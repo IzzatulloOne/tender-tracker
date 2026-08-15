@@ -1,0 +1,130 @@
+# Три контейнера по заданию 9: приложение, база и брокер.
+#
+# Версия схемы (`version:`) не указана намеренно: в современных версиях
+# Docker Compose это поле игнорируется и вызывает предупреждение.
+
+services:
+  db:
+    image: postgres:16-alpine
+    # Точный мажорный тег, а не `latest`. С `latest` состав окружения зависит
+    # от даты запуска: сегодня поднялся PostgreSQL 16, завтра 17 с другим
+    # форматом данных на диске.
+    environment:
+      POSTGRES_USER: tender
+      POSTGRES_DB: tender
+      # Пароль подставляется из окружения. Значение по умолчанию — только
+      # для локального запуска, чтобы `docker compose up` работал сразу.
+      # В проде переменная приходит из секретов и в git не попадает.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tender_local_dev}
+    volumes:
+      # Именованный том: без него данные живут внутри контейнера и исчезают
+      # при пересоздании — а `docker compose up --build` пересоздаёт контейнеры.
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # pg_isready проверяет готовность именно принимать соединения.
+      # Открытый порт этого не означает: PostgreSQL держит порт открытым
+      # ещё во время инициализации кластера и отвечает отказом.
+      test: ["CMD-SHELL", "pg_isready -U tender -d tender"]
+      interval: 3s
+      timeout: 3s
+      # retries с запасом на первый запуск: инициализация пустого кластера
+      # занимает заметно дольше, чем последующие старты.
+      retries: 20
+    # Порт наружу не публикуется. База нужна только приложению внутри сети
+    # compose. Публикация 5432 на хост открыла бы её всем, кто имеет доступ
+    # к машине, без всякой необходимости.
+
+  redis:
+    image: redis:7-alpine
+    # appendonly yes включает запись на диск. Без неё перезапуск контейнера
+    # обнуляет ленту событий. Потеря ленты не критична (источник правды —
+    # PostgreSQL), но терять её на каждом рестарте незачем.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    environment:
+      # Хосты — это имена сервисов. Compose поднимает свой DNS, и `db`
+      # резолвится в адрес контейнера базы. Адреса жёстко не прописываются:
+      # при пересоздании контейнера IP меняется.
+      DATABASE_URL: postgresql+psycopg://tender:${POSTGRES_PASSWORD:-tender_local_dev}@db:5432/tender
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      db:
+        # condition: service_healthy, а не просто depends_on.
+        # Обычный depends_on ждёт только запуска контейнера, а не готовности
+        # процесса внутри. Приложение стартовало бы раньше базы и падало бы
+        # на первой же миграции.
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    healthcheck:
+      # Проверка идёт через /health, который реально ходит в PostgreSQL и
+      # Redis. Используется python из образа: ставить curl только ради
+      # healthcheck — это лишний пакет в продовом образе.
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health').read()"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      # start_period даёт время на ожидание базы и накат миграций.
+      # Без него контейнер помечается нездоровым, пока идёт нормальный старт.
+      start_period: 30s
+    restart: unless-stopped
+
+  tests:
+    # Тесты идут тем же образом, что и приложение, — то есть на тех же
+    # версиях пакетов. Прогон на другом окружении проверял бы другое.
+    build: .
+    profiles:
+      # profiles исключает сервис из обычного `docker compose up`, поэтому
+      # по умолчанию поднимаются ровно три контейнера, как требует задание.
+      # Запуск: docker compose --profile test run --rm tests
+      - test
+    environment:
+      DATABASE_URL: postgresql+psycopg://tender:${POSTGRES_PASSWORD:-tender_local_dev}@db:5432/tender
+      REDIS_URL: redis://redis:6379/0
+      # Отдельный поток событий, чтобы тесты не чистили ленту работающего
+      # сервиса, если он поднят рядом.
+      EVENTS_STREAM: tender.status.test
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Тестовый контейнер запускается от root, в отличие от продового.
+    # Причина: пакеты в образе установлены в системный site-packages, который
+    # принадлежит root, и пользователь app не может доустановить туда pytest.
+    # Открывать ему запись в site-packages ради тестов означало бы ослабить
+    # продовый образ. Контейнер с тестами одноразовый и наружу не смотрит,
+    # поэтому root здесь безопасен.
+    user: root
+    volumes:
+      # Тесты и dev-зависимости не входят в продовый образ — они не нужны
+      # работающему сервису. Здесь они подключаются томом только на время
+      # прогона.
+      - ./tests:/app/tests:ro
+      - ./requirements-dev.txt:/app/requirements-dev.txt:ro
+      - ./requirements.txt:/app/requirements.txt:ro
+      - ./pyproject.toml:/app/pyproject.toml:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        pip install --quiet --timeout 120 --retries 8 -r requirements-dev.txt
+        exec ./entrypoint.sh python -m pytest -v
+
+volumes:
+  pgdata:
+  redisdata:
