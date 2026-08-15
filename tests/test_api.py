@@ -94,6 +94,30 @@ def test_reason_is_required(client):
     assert response.status_code == 422, response.text
 
 
+def test_reason_is_optional_on_creation(client):
+    """При создании причина необязательна — и это решение, а не недосмотр.
+
+    Асимметрия со сменой статуса намеренная: событие создания объясняет себя
+    само, а причина смены статуса — единственное место, где остаётся ответ
+    на вопрос "почему".
+
+    Тест закрепляет обе половины: запрос без reason проходит, и в журнале
+    оказывается осмысленный текст по умолчанию, а не пустая строка.
+    """
+    payload = {
+        "title": "Поставка серверного оборудования",
+        "customer": "ГУП Электросвязь",
+        "amount": "1500000.00",
+        "created_by": "izzatullo",
+    }
+
+    response = client.post("/tenders", json=payload)
+    assert response.status_code == 201, response.text
+
+    history = client.get(f"/tenders/{response.json()['id']}/history").json()
+    assert history[0]["reason"] == "Создание тендера"
+
+
 def test_unknown_tender_returns_404(client):
     assert client.get("/tenders/999999").status_code == 404
     assert client.get("/tenders/999999/history").status_code == 404
