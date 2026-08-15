@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Виртуальные окружения
+.venv/
+venv/
+
+# Секреты. Файл .env содержит пароли и в репозиторий не попадает —
+# в git лежит только .env.example с именами переменных без значений.
+.env
+.env.local
+.env.*.local
+
+# Инструменты и ОС
+.idea/
+.vscode/
+.DS_Store
+*.swp
