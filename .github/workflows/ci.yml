@@ -123,58 +123,11 @@ jobs:
         # если хоть один не поднялся.
         run: docker compose up -d --build --wait --wait-timeout 180
 
-      - name: Проверка /health
-        run: |
-          set -e
-          response=$(curl --fail --silent http://localhost:8000/health)
-          echo "$response"
-          # Мало получить код 200: health отвечает 200 и в состоянии,
-          # когда одна из зависимостей отвалилась. Проверяются обе.
-          echo "$response" | grep -q '"postgres":true'
-          echo "$response" | grep -q '"redis":true'
-
       - name: Сквозная проверка сценария
-        # Полный путь тендера через настоящий HTTP: создание, смена статуса,
-        # отклонение запрещённого перехода, журнал. Это проверка собранного
-        # образа, а не исходников — то есть того самого артефакта,
-        # который поедет дальше.
-        run: |
-          set -e
-
-          tender_id=$(curl --fail --silent -X POST http://localhost:8000/tenders \
-            -H 'Content-Type: application/json' \
-            -d '{"title":"Поставка оборудования","customer":"ГУП Электросвязь","amount":"1500000.00","created_by":"ci","reason":"Проверка пайплайна"}' \
-            | python -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-
-          echo "Создан тендер $tender_id"
-
-          curl --fail --silent -X PATCH "http://localhost:8000/tenders/$tender_id/status" \
-            -H 'Content-Type: application/json' \
-            -d '{"status":"active","changed_by":"ci","reason":"Заявка подана"}' > /dev/null
-
-          # Запрещённый переход обязан вернуть 409. Флага --fail здесь нет
-          # намеренно: ошибка — это ожидаемый результат, а не сбой шага.
-          code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
-            -X PATCH "http://localhost:8000/tenders/$tender_id/status" \
-            -H 'Content-Type: application/json' \
-            -d '{"status":"draft","changed_by":"ci","reason":"Откат назад"}')
-
-          if [ "$code" != "409" ]; then
-            echo "Ожидался код 409 на запрещённый переход, получен $code"
-            exit 1
-          fi
-
-          history_len=$(curl --fail --silent "http://localhost:8000/tenders/$tender_id/history" \
-            | python -c 'import json,sys; print(len(json.load(sys.stdin)))')
-
-          # Две записи: создание и переход в active. Отклонённый переход
-          # следов оставить не должен.
-          if [ "$history_len" != "2" ]; then
-            echo "Ожидалось 2 записи в истории, получено $history_len"
-            exit 1
-          fi
-
-          echo "Сценарий пройден"
+        # Тот же скрипт, которым стадия deploy проверяет развёрнутый образ.
+        # Одна проверка в одном файле: две копии разошлись бы на второй
+        # правке, продолжая называться одинаково.
+        run: ./scripts/smoke.sh http://localhost:8000
 
       - name: Логи контейнеров при падении
         # if: failure() — логи нужны именно тогда, когда что-то сломалось.
@@ -211,6 +164,7 @@ jobs:
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
 
       - name: Сборка и публикация
+        id: build
         # Два тега: неизменяемый по SHA коммита и подвижный latest.
         #
         # Почему это заменяет деплой на сервер:
@@ -229,3 +183,92 @@ jobs:
           docker push "$image:latest"
 
           echo "Опубликовано: $image:${{ github.sha }}"
+          echo "image=$image:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+    outputs:
+      # Тег передаётся дальше по SHA коммита, а не как latest.
+      # latest — подвижная ссылка: пока стадия deploy до неё дойдёт, туда
+      # может указывать уже другая сборка, и развернётся не то, что
+      # проверяли.
+      image: ${{ steps.build.outputs.image }}
+
+  deploy:
+    name: CD — развёртывание опубликованного образа
+    runs-on: ubuntu-latest
+    needs: [publish]
+    if: github.ref == 'refs/heads/main'
+
+    permissions:
+      contents: read
+      # packages: read — чтобы скачать образ, опубликованный предыдущей
+      # стадией. Права на запись здесь не нужны: развёртывание ничего
+      # не публикует.
+      packages: read
+
+    # environment связывает запуск с окружением GitHub. Практическая польза:
+    # в интерфейсе видно историю развёртываний с указанием версии, а при
+    # необходимости на окружение вешается ручное подтверждение — тогда
+    # выкатка на прод потребует нажатия кнопки, а код пайплайна не меняется.
+    environment:
+      name: staging
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Вход в реестр
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: Развернуть и проверить
+        # Развёртывание идёт тем же скриптом, который лежит в репозитории и
+        # запускается руками одной командой. Пайплайн не знает никаких
+        # особых шагов — он вызывает ровно то, что доступно человеку.
+        #
+        # Целевая среда здесь — сам раннер. Это честное ограничение:
+        # постоянного сервера у проекта нет. Но проверяется именно то, ради
+        # чего стадия существует, — что опубликованный артефакт скачивается,
+        # поднимается, накатывает миграции и обслуживает запросы.
+        # Смена цели на реальный хост — это одна переменная окружения,
+        # разобрано в SOLUTION.md.
+        env:
+          IMAGE: ${{ needs.publish.outputs.image }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD || 'ci_deploy_password' }}
+        run: ./scripts/deploy.sh
+
+      - name: Проверка отката
+        # Отдельная проверка: механизм отката должен работать до того, как
+        # понадобится. Откат, впервые запускаемый в момент аварии, — это
+        # не откат, а надежда.
+        #
+        # Разворачивается заведомо несуществующий тег. Скрипт обязан
+        # завершиться ошибкой и вернуть предыдущий рабочий образ.
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/tender-tracker:заведомо-несуществующий-тег
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD || 'ci_deploy_password' }}
+        run: |
+          set -e
+          if ./scripts/deploy.sh; then
+            echo "Развёртывание несуществующего образа прошло успешно — этого быть не должно"
+            exit 1
+          fi
+          echo "Скрипт корректно отклонил битый образ"
+
+          # После отката сервис обязан работать на предыдущей версии.
+          ./scripts/smoke.sh http://localhost:8000
+          echo "Откат подтверждён: сервис жив на предыдущем образе"
+
+      - name: Логи при падении
+        if: failure()
+        # IMAGE и POSTGRES_PASSWORD нужны даже здесь: в docker-compose.prod.yml
+        # обе переменные объявлены обязательными через синтаксис `:?`, поэтому
+        # без них не отработает даже чтение логов.
+        env:
+          IMAGE: ${{ needs.publish.outputs.image }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD || 'ci_deploy_password' }}
+        run: docker compose -f docker-compose.prod.yml logs
+
+      - name: Остановить
+        if: always()
+        env:
+          IMAGE: ${{ needs.publish.outputs.image }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD || 'ci_deploy_password' }}
+        run: docker compose -f docker-compose.prod.yml down -v
