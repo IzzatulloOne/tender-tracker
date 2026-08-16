@@ -22,9 +22,9 @@ jobs:
     # PostgreSQL, ни Redis, ни установка приложения. Так ошибка
     # форматирования видна через ~20 секунд, не дожидаясь поднятия базы.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           # Кэш pip по хэшу requirements-файлов: пока зависимости не менялись,
@@ -89,9 +89,9 @@ jobs:
       REDIS_URL: redis://localhost:6379/0
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -113,7 +113,7 @@ jobs:
     needs: [lint, tests]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Поднять все три контейнера
         # Проверяется не только то, что образ собирается, но и то, что
@@ -156,7 +156,7 @@ jobs:
       packages: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Вход в реестр
         # GITHUB_TOKEN выдаётся самим GitHub на время запуска. Отдельный
@@ -213,7 +213,7 @@ jobs:
       name: staging
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Вход в реестр
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
